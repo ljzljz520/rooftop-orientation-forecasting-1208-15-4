@@ -24,6 +24,18 @@ from .config import (
     BENCH_BATCH_SIZE,
     BENCH_BUDGET_SECONDS,
     BENCH_WORKERS,
+    CLEAN_BENCH_BUDGET_SECONDS,
+    CLEAN_BENCH_ROOFS,
+    CLEAN_BENCH_WINDOWS,
+    CLEAN_BENCH_WORKERS,
+    CLEAN_CREWS,
+    CLEAN_DURATION_SLOTS,
+    CLEAN_KWH_TOLERANCE,
+    CLEAN_REPLAY_DAYS,
+    CLEAN_REPLAY_LOG_TOLERANCE,
+    CLEAN_REPLAY_MODEL_TOLERANCE_KWH,
+    CLEAN_REPLAY_RECORDS,
+    CLEAN_REPLAY_RESCHEDULES,
     EAST_AZ,
     NORMALIZED_PEAK_TOLERANCE,
     PEAK_INDEX_TOLERANCE,
@@ -38,9 +50,25 @@ from .runner import (
     train_batch_single_process,
 )
 from .scenarios import (
+    build_cleaning_dataset,
     build_east_west_pair,
     build_field_dataset,
     twin_before_after,
+)
+from .schedule import (
+    RoofJob,
+    actual_outage_kwh,
+    crew_conflicts,
+    greedy_optimality_violations,
+    jobs_from_specs,
+    loss_curves_sharded,
+    loss_curves_solo,
+    planned_crew_conflicts,
+    schedule_fleet,
+    score_windows,
+    shard_jobs_by_orientation,
+    simulate_replay,
+    split_round_robin,
 )
 
 
@@ -305,6 +333,162 @@ def check_throughput(
 
 
 # ---------------------------------------------------------------------------
+# 8. Cleaning trips split by orientation even when sites share a name.
+# ---------------------------------------------------------------------------
+def _cleaning_setup():
+    ds = build_cleaning_dataset()
+    model = OrientationModel(ds.mapping())
+    model.train(ds.rows())
+    jobs = jobs_from_specs(ds.specs)
+    return ds, model, jobs
+
+
+def check_clean_same_name_split() -> CheckResult:
+    _ds, model, jobs = _cleaning_setup()
+    losses = loss_curves_solo(jobs, model)
+    schedule = schedule_fleet(jobs, model, losses, CLEAN_CREWS)
+
+    trips = schedule.trips()
+    mixed = [k for k, v in trips.items() if len({a.orientation for a in v}) > 1]
+    sites = {j.site for j in jobs}
+    unsplit = [
+        s
+        for s in sites
+        if len({t for t in trips if t.startswith(f"{s}:")})
+        != len({a.orientation for a in schedule.assignments if a.site == s})
+    ]
+    violations = greedy_optimality_violations(schedule, losses, CLEAN_CREWS)
+    passed = not mixed and not unsplit and not violations
+    return CheckResult(
+        "clean_same_name_split",
+        passed,
+        f"trips={sorted(trips)}, mixed={mixed}, unsplit_sites={unsplit}, "
+        f"optimality_violations={len(violations)}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. Swapping the east/west inference shards cannot move a predicted loss,
+#    and the dispatched windows must come out identical.
+# ---------------------------------------------------------------------------
+def check_clean_shard_swap() -> CheckResult:
+    _ds, model, jobs = _cleaning_setup()
+    solo = loss_curves_solo(jobs, model)
+
+    groups = shard_jobs_by_orientation(jobs, model)
+    east_shard = groups["east"]
+    west_shard = groups["west"]
+    swapped = loss_curves_sharded([west_shard, east_shard], model, workers=2)
+    normal = loss_curves_sharded([east_shard, west_shard], model, workers=2)
+
+    worst = 0.0
+    for roof_id, curve in solo.items():
+        for a, b in zip(curve, swapped[roof_id]):
+            worst = max(worst, abs(a - b))
+
+    def windows(losses):
+        plan = schedule_fleet(jobs, model, losses, CLEAN_CREWS)
+        return {
+            a.roof_id: (a.start_slot, a.duration_slots, a.crew_id)
+            for a in plan.assignments
+        }
+
+    same_windows = windows(solo) == windows(swapped) == windows(normal)
+    passed = worst < CLEAN_KWH_TOLERANCE and same_windows
+    return CheckResult(
+        "clean_shard_swap",
+        passed,
+        f"max |d_loss|={worst:.2e} kWh (tol {CLEAN_KWH_TOLERANCE}), "
+        f"identical_windows={same_windows}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 10. Replay 30 logged cleanings (4 moved same-day): outage amounts must
+#     match ground truth and no crew may be double-booked.
+# ---------------------------------------------------------------------------
+def check_clean_replay() -> CheckResult:
+    ds, model, jobs = _cleaning_setup()
+    records = simulate_replay(
+        model,
+        jobs,
+        ds.specs,
+        CLEAN_CREWS,
+        days=CLEAN_REPLAY_DAYS,
+        reschedules=CLEAN_REPLAY_RESCHEDULES,
+        seed=SEED,
+    )
+
+    conflicts = crew_conflicts(records)
+    planned_conflicts = planned_crew_conflicts(records)
+    bad_logs = [
+        r.record_id
+        for r in records
+        if abs(
+            r.actual_outage_kwh
+            - actual_outage_kwh(ds.specs[r.roof_id], r.actual_start, r.duration_slots)
+        )
+        > CLEAN_REPLAY_LOG_TOLERANCE
+    ]
+    rescheduled = [r for r in records if r.rescheduled]
+
+    loss_curves = loss_curves_solo(jobs, model)
+    model_err = 0.0
+    for r in records:
+        curve = loss_curves[r.roof_id]
+        predicted = sum(curve[r.actual_start : r.actual_start + r.duration_slots])
+        model_err = max(model_err, abs(predicted - r.actual_outage_kwh))
+
+    passed = (
+        len(records) == CLEAN_REPLAY_RECORDS
+        and len(rescheduled) == CLEAN_REPLAY_RESCHEDULES
+        and not conflicts
+        and not planned_conflicts
+        and not bad_logs
+        and model_err < CLEAN_REPLAY_MODEL_TOLERANCE_KWH
+    )
+    return CheckResult(
+        "clean_replay",
+        passed,
+        f"records={len(records)}, rescheduled={len(rescheduled)}, "
+        f"crew_conflicts={len(conflicts)}, planned_conflicts={len(planned_conflicts)}, "
+        f"bad_logs={len(bad_logs)}, max_model_err={model_err:.3f} kWh",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 11. Scoring throughput: 10k candidate windows evaluated within the budget
+#     on two workers.
+# ---------------------------------------------------------------------------
+def check_clean_scoring_throughput() -> CheckResult:
+    _ds, model, _jobs = _cleaning_setup()
+    bench_jobs = []
+    for i in range(CLEAN_BENCH_ROOFS):
+        az = (60.0 + (i * 7) % 60) if i % 2 == 0 else (240.0 + (i * 7) % 60)
+        roof_id = f"bench_{i}"
+        model.set_azimuth(roof_id, az)
+        bench_jobs.append(
+            RoofJob(roof_id=roof_id, site=f"bench_site_{i % 37}", capacity=3.0 + (i % 7) * 0.5)
+        )
+
+    shards = split_round_robin(bench_jobs, CLEAN_BENCH_WORKERS * 2)
+    start = time.perf_counter()
+    curves = loss_curves_sharded(shards, model, workers=CLEAN_BENCH_WORKERS)
+    scored = score_windows(curves)
+    schedule_fleet(bench_jobs[: len(CLEAN_CREWS) * 6], model, curves, CLEAN_CREWS)
+    elapsed = time.perf_counter() - start
+
+    n_windows = sum(len(v) for v in scored.values())
+    passed = n_windows >= CLEAN_BENCH_WINDOWS and elapsed <= CLEAN_BENCH_BUDGET_SECONDS
+    return CheckResult(
+        "clean_scoring_throughput",
+        passed,
+        f"{n_windows} windows on {CLEAN_BENCH_WORKERS} workers in "
+        f"{elapsed:.3f}s (budget {CLEAN_BENCH_BUDGET_SECONDS:.2f}s)",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Aggregate.
 # ---------------------------------------------------------------------------
 def run_all(*, include_throughput: bool = True) -> list[CheckResult]:
@@ -315,9 +499,13 @@ def run_all(*, include_throughput: bool = True) -> list[CheckResult]:
         check_label_vs_install(),
         check_restore_no_stale_orientation(),
         check_output_signatures(),
+        check_clean_same_name_split(),
+        check_clean_shard_swap(),
+        check_clean_replay(),
     ]
     if include_throughput:
         results.append(check_throughput())
+        results.append(check_clean_scoring_throughput())
     return results
 
 

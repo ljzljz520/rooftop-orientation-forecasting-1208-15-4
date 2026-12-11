@@ -182,6 +182,36 @@ def twin_before_after() -> dict[str, tuple[RoofSpec, RoofSpec]]:
     return {k: (before[k], after[k]) for k in before}
 
 
+def build_cleaning_dataset() -> FieldDataset:
+    """Fleet for the cleaning scheduler: three sites, each with an east and a
+    west slope sharing the site's name."""
+    ds = FieldDataset()
+    for site, capacity in (("harbor", 5.0), ("meridian", 6.0), ("delta", 4.5)):
+        ds.add(
+            RoofSpec(
+                roof_id=f"{site}_east",
+                site=site,
+                display_slope="east",
+                physical_azimuth=EAST_AZ,
+                mapped_azimuth=EAST_AZ,
+                shading=shading_east(),
+                capacity=capacity,
+            )
+        )
+        ds.add(
+            RoofSpec(
+                roof_id=f"{site}_west",
+                site=site,
+                display_slope="west",
+                physical_azimuth=WEST_AZ,
+                mapped_azimuth=WEST_AZ,
+                shading=shading_west(),
+                capacity=capacity,
+            )
+        )
+    return ds
+
+
 def build_east_west_pair(noise_amp: float = 0.0) -> tuple[TrainingRow, TrainingRow]:
     """The canonical east + west measured peak lines under one sun."""
     east = RoofSpec(
